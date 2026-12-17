@@ -1,10 +1,41 @@
-import { startRouter, navigate, replace, matchRoute } from './router.js';
+import { startRouter, navigate, replace } from './router.js';
 import {
-  home, catalog, detail, booking, confirmation, history, notFound, card
+  home, catalog, detail, booking, confirmation, history, notFound, card,
+  step1, step2, step3, step4
 } from './views/templates.js';
 import { api } from './services/api.js';
+import { calculatePrice } from './domain/pricing.js';
+import { validateStep, firstIncompleteStep } from './domain/validation.js';
+import {
+  loadDraft, saveDraft, resetDraft, updateDraft, applyRoomChange, emptyDraft
+} from './state/draft.js';
 
 const app = document.querySelector('#app');
+
+
+
+
+let spacesCache = null;
+let servicesCache = null;
+let tariffsCache = null;
+let metaCache = null;
+
+async function loadSpaces() {
+  if (!spacesCache) spacesCache = await api.spaces();
+  return spacesCache;
+}
+async function loadServices() {
+  if (!servicesCache) servicesCache = await api.services();
+  return servicesCache;
+}
+async function loadTariffs() {
+  if (!tariffsCache) tariffsCache = await api.tariffs();
+  return tariffsCache;
+}
+async function loadMeta() {
+  if (!metaCache) metaCache = await api.meta();
+  return metaCache;
+}
 
 function setTitle(title) {
   document.title = title ? `${title} — SpaceBook` : 'SpaceBook';
@@ -27,6 +58,8 @@ function showError(message, status) {
   app.append(box);
 }
 
+
+
 async function renderHome() {
   setTitle('Главная');
   app.innerHTML = home;
@@ -38,10 +71,9 @@ async function renderCatalog() {
   const status = document.querySelector('#catalog-status');
   const list = document.querySelector('#space-list');
   const count = document.querySelector('#catalog-count');
-
   status.textContent = 'Загрузка помещений…';
   try {
-    const spaces = await api.spaces();
+    const spaces = await loadSpaces();
     count.textContent = `Найдено помещений: ${spaces.length}`;
     status.textContent = '';
     const frag = document.createDocumentFragment();
@@ -69,14 +101,8 @@ async function renderDetail(id) {
   const cap = document.querySelector('#space-capacity');
   const rate = document.querySelector('#space-rate');
   const start = document.querySelector('#start-booking');
-
   try {
     const space = await api.space(id);
-    if (!space) {
-      app.innerHTML = notFound;
-      setTitle('404');
-      return;
-    }
     name.textContent = space.name;
     desc.textContent = space.description;
     cap.textContent = `Вместимость: до ${space.capacity} человек`;
@@ -84,28 +110,9 @@ async function renderDetail(id) {
     start.setAttribute('href', `/booking/${space.id}/1`);
     setTitle(space.name);
   } catch (e) {
-    if (e.status === 404) {
-      app.innerHTML = notFound;
-      setTitle('404');
-    } else {
-      showError(e.message, e.status);
-    }
+    if (e.status === 404) { setTitle('404'); app.innerHTML = notFound; }
+    else showError(e.message, e.status);
   }
-}
-
-function renderBooking(id, step) {
-  setTitle('Бронирование');
-  app.innerHTML = booking;
-  // Заготовка этапа 3: пока просто показываем номер шага.
-  const content = document.querySelector('#step-content');
-  content.textContent = `Мастер бронирования: помещение ${id}, шаг ${step}. Реализация — этап 3.`;
-}
-
-function renderConfirmation(id) {
-  setTitle('Подтверждение');
-  app.innerHTML = confirmation;
-  const result = document.querySelector('#booking-result');
-  result.textContent = `Бронь №${id} оформлена. Детали появятся на этапе 6.`;
 }
 
 async function renderHistory() {
@@ -144,22 +151,260 @@ function renderNotFound() {
   app.innerHTML = notFound;
 }
 
+
+
+
+function escapeHtml(s) {
+  return String(s);
+}
+
+function renderSummary(room, draft, services, tariffs) {
+  const sum = document.querySelector('#summary');
+  const totalEl = document.querySelector('#total');
+  if (!sum || !totalEl) return;
+
+  sum.innerHTML = '';
+  const rows = [];
+  if (room) rows.push(['Помещение', room.name]);
+  if (draft.date) rows.push(['Дата', draft.date]);
+  if (Number.isInteger(draft.startHour)) rows.push(['Начало', `${draft.startHour}:00`]);
+  if (Number.isInteger(draft.hours)) rows.push(['Часов', String(draft.hours)]);
+  if (Number.isInteger(draft.people)) rows.push(['Участников', String(draft.people)]);
+  const chosen = (services || []).filter(s => (draft.serviceIds || []).includes(s.id));
+  if (chosen.length) rows.push(['Услуги', chosen.map(s => s.name).join(', ')]);
+
+  for (const [k, v] of rows) {
+    const p = document.createElement('p');
+    p.textContent = `${k}: ${v}`;
+    sum.append(p);
+  }
+
+  const price = calculatePrice(room, draft, services, tariffs);
+  if (price.complete) totalEl.textContent = `${price.total} ₽`;
+  else totalEl.textContent = '— ₽';
+}
+
+function renderStepMarkers(step) {
+  document.querySelectorAll('.steps li').forEach(li => {
+    const n = Number(li.dataset.step);
+    li.classList.toggle('active', n === step);
+    li.setAttribute('aria-current', n === step ? 'step' : 'false');
+  });
+}
+
+function showFormError(message) {
+  const el = document.querySelector('#form-error');
+  if (el) el.textContent = message || '';
+}
+
+function renderFieldErrors(errors) {
+  document.querySelectorAll('[data-error-for]').forEach(el => el.remove());
+  document.querySelectorAll('.field-invalid').forEach(el => el.classList.remove('field-invalid'));
+  for (const [field, message] of Object.entries(errors || {})) {
+    const input = document.querySelector(`[name="${field}"]`) || document.querySelector(`#${field}`);
+    if (!input) continue;
+    input.classList.add('field-invalid');
+    const p = document.createElement('p');
+    p.className = 'error';
+    p.dataset.errorFor = field;
+    p.textContent = message;
+    (input.closest('label') || input.parentElement).append(p);
+  }
+}
+
+async function renderBooking(id, step) {
+  setTitle('Бронирование');
+  app.innerHTML = booking;
+
+  const stepNum = Number(step);
+  const [spaces, services, tariffs, meta] = await Promise.all([
+    loadSpaces(), loadServices(), loadTariffs(), loadMeta()
+  ]);
+
+  const roomFromUrl = spaces.find(s => s.id === Number(id));
+  if (!roomFromUrl) { setTitle('404'); app.innerHTML = notFound; return; }
+
+  let draft = loadDraft();
+
+
+
+  if (draft.spaceId && draft.spaceId !== roomFromUrl.id) {
+    draft = { ...emptyDraft(), spaceId: roomFromUrl.id };
+    saveDraft(draft);
+  } else if (!draft.spaceId) {
+    draft = { ...draft, spaceId: roomFromUrl.id };
+    saveDraft(draft);
+  }
+
+
+  const firstIncomplete = firstIncompleteStep(draft, roomFromUrl, meta, tariffs);
+  if (stepNum > firstIncomplete) {
+    replace(`/booking/${roomFromUrl.id}/${firstIncomplete}`);
+    return;
+  }
+
+  renderStepMarkers(stepNum);
+  renderSummary(roomFromUrl, draft, services, tariffs);
+  renderFieldErrors({});
+  showFormError('');
+
+  const content = document.querySelector('#step-content');
+  const form = document.querySelector('#booking-form');
+  const prevBtn = document.querySelector('#prev-step');
+  const nextBtn = document.querySelector('#next-step');
+  const cancelBtn = document.querySelector('#cancel-draft');
+
+
+
+  if (stepNum === 1) {
+    content.innerHTML = step1;
+    const select = document.querySelector('#space-select');
+    for (const s of spaces) {
+      const opt = document.createElement('option');
+      opt.value = String(s.id);
+      opt.textContent = `${s.name} — ${s.hourlyRate} ₽/ч, до ${s.capacity} чел.`;
+      if (s.id === draft.spaceId) opt.selected = true;
+      select.append(opt);
+    }
+    select.addEventListener('change', () => {
+      const newRoom = spaces.find(s => s.id === Number(select.value));
+      draft = applyRoomChange(draft, newRoom);
+      saveDraft(draft);
+      replace(`/booking/${newRoom.id}/1`);
+      // перерисовка
+      renderBooking(newRoom.id, 1);
+    });
+  }
+
+
+
+  if (stepNum === 2) {
+    content.innerHTML = step2;
+    const date = form.querySelector('[name="date"]');
+    const start = form.querySelector('[name="startHour"]');
+    const hours = form.querySelector('[name="hours"]');
+    const people = form.querySelector('[name="people"]');
+
+    date.value = draft.date || meta.today;
+    start.value = String(draft.startHour);
+    hours.value = String(draft.hours);
+    people.value = String(draft.people);
+
+    const onChange = () => {
+      draft = updateDraft({
+        date: date.value,
+        startHour: Number(start.value),
+        hours: Number(hours.value),
+        people: Number(people.value)
+      });
+      renderSummary(roomFromUrl, draft, services, tariffs);
+    };
+    [date, start, hours, people].forEach(el => el.addEventListener('input', onChange));
+  }
+
+
+
+  if (stepNum === 3) {
+    content.innerHTML = step3;
+    const box = document.querySelector('#service-options');
+    const allowed = services.filter(s => roomFromUrl.services.includes(s.id));
+    if (!allowed.length) {
+      const p = document.createElement('p');
+      p.textContent = 'Для этого помещения дополнительные услуги не предусмотрены.';
+      box.append(p);
+    }
+    for (const s of allowed) {
+      const label = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.name = 'serviceIds';
+      cb.value = s.id;
+      cb.checked = (draft.serviceIds || []).includes(s.id);
+      cb.addEventListener('change', () => {
+        const checked = [...box.querySelectorAll('input[name="serviceIds"]:checked')].map(x => x.value);
+        draft = updateDraft({ serviceIds: checked });
+        renderSummary(roomFromUrl, draft, services, tariffs);
+      });
+      label.append(cb, document.createTextNode(` ${s.name} — ${s.price} ₽`));
+      box.append(label);
+    }
+  }
+
+
+  if (stepNum === 4) {
+    content.innerHTML = step4;
+    const review = document.querySelector('#review');
+    const chosen = services.filter(s => (draft.serviceIds || []).includes(s.id));
+    const rows = [
+      ['Помещение', roomFromUrl.name],
+      ['Дата', draft.date],
+      ['Время', `${draft.startHour}:00 — ${draft.startHour + draft.hours}:00 (${draft.hours} ч)`],
+      ['Участников', String(draft.people)],
+      ['Услуги', chosen.length ? chosen.map(s => s.name).join(', ') : 'нет']
+    ];
+    for (const [k, v] of rows) {
+      const p = document.createElement('p');
+      p.textContent = `${k}: ${v}`;
+      review.append(p);
+    }
+    const price = calculatePrice(roomFromUrl, draft, services, tariffs);
+    const totalP = document.createElement('p');
+    totalP.className = 'price';
+    totalP.textContent = `Итого: ${price.total} ₽`;
+    review.append(totalP);
+  }
+
+
+
+
+  prevBtn.addEventListener('click', () => {
+    if (stepNum === 1) navigate('/spaces');
+    else navigate(`/booking/${roomFromUrl.id}/${stepNum - 1}`);
+  });
+
+  nextBtn.textContent = stepNum === 4 ? 'Подтвердить' : 'Продолжить';
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = validateStep(stepNum, draft, roomFromUrl, meta, tariffs);
+    renderFieldErrors(v.errors);
+    showFormError('');
+    if (!v.valid) return;
+    if (stepNum < 4) {
+      navigate(`/booking/${roomFromUrl.id}/${stepNum + 1}`);
+    } else {
+
+      showFormError('Отправка брони будет реализована на этапе 6.');
+    }
+  });
+
+  cancelBtn.addEventListener('click', () => {
+    if (confirm('Отменить оформление и удалить черновик?')) {
+      resetDraft();
+      navigate('/spaces');
+    }
+  });
+}
+
+
+
+
+function renderConfirmation(id) {
+  setTitle('Подтверждение');
+  app.innerHTML = confirmation;
+  const result = document.querySelector('#booking-result');
+  result.textContent = `Бронь №${id} оформлена. Детали появятся на этапе 6.`;
+}
+
 async function handleRoute(matched) {
   switch (matched.name) {
-    case 'home':
-      return renderHome();
-    case 'catalog':
-      return renderCatalog();
-    case 'detail':
-      return renderDetail(matched.params.id);
-    case 'booking':
-      return renderBooking(matched.params.id, matched.params.step);
-    case 'confirmation':
-      return renderConfirmation(matched.params.id);
-    case 'history':
-      return renderHistory();
-    default:
-      return renderNotFound();
+    case 'home': return renderHome();
+    case 'catalog': return renderCatalog();
+    case 'detail': return renderDetail(matched.params.id);
+    case 'booking': return renderBooking(matched.params.id, matched.params.step);
+    case 'confirmation': return renderConfirmation(matched.params.id);
+    case 'history': return renderHistory();
+    default: return renderNotFound();
   }
 }
 
