@@ -12,13 +12,11 @@ import {
 
 const app = document.querySelector('#app');
 
-
-
-
 let spacesCache = null;
 let servicesCache = null;
 let tariffsCache = null;
 let metaCache = null;
+let isSubmitting = false;
 
 async function loadSpaces() {
   if (!spacesCache) spacesCache = await api.spaces();
@@ -57,6 +55,8 @@ function showError(message, status) {
   box.append(h, p, a);
   app.append(box);
 }
+
+
 
 
 
@@ -154,10 +154,6 @@ function renderNotFound() {
 
 
 
-function escapeHtml(s) {
-  return String(s);
-}
-
 function renderSummary(room, draft, services, tariffs) {
   const sum = document.querySelector('#summary');
   const totalEl = document.querySelector('#total');
@@ -212,6 +208,49 @@ function renderFieldErrors(errors) {
   }
 }
 
+async function loadBusyIntervals(spaceId, date) {
+  try {
+    const all = await api.bookings({ spaceId: String(spaceId), date });
+    return all
+      .filter(b => b.spaceId === Number(spaceId) && b.date === date)
+      .map(b => ({ start: b.startHour, end: b.startHour + b.hours, seed: !!b.seed }));
+  } catch {
+    return [];
+  }
+}
+
+function showBusyHint(busy) {
+  const content = document.querySelector('#step-content');
+  if (!content) return;
+  content.querySelectorAll('[data-busy-hint]').forEach(el => el.remove());
+
+  const box = document.createElement('div');
+  box.className = 'notice';
+  box.dataset.busyHint = '1';
+
+  const title = document.createElement('p');
+  title.textContent = 'Занятые интервалы на выбранную дату:';
+  box.append(title);
+
+  if (!busy.length) {
+    const p = document.createElement('p');
+    p.textContent = 'Занятых интервалов нет.';
+    box.append(p);
+  } else {
+    for (const b of busy) {
+      const p = document.createElement('p');
+      p.textContent = `${b.start}:00 — ${b.end}:00${b.seed ? ' (тестовая бронь)' : ''}`;
+      box.append(p);
+    }
+  }
+
+  const suggest = document.createElement('p');
+  suggest.textContent = 'Попробуйте свободное время, например 09:00–11:00 (если не занято).';
+  box.append(suggest);
+
+  content.prepend(box);
+}
+
 async function renderBooking(id, step) {
   setTitle('Бронирование');
   app.innerHTML = booking;
@@ -226,8 +265,6 @@ async function renderBooking(id, step) {
 
   let draft = loadDraft();
 
-
-
   if (draft.spaceId && draft.spaceId !== roomFromUrl.id) {
     draft = { ...emptyDraft(), spaceId: roomFromUrl.id };
     saveDraft(draft);
@@ -235,7 +272,6 @@ async function renderBooking(id, step) {
     draft = { ...draft, spaceId: roomFromUrl.id };
     saveDraft(draft);
   }
-
 
   const firstIncomplete = firstIncompleteStep(draft, roomFromUrl, meta, tariffs);
   if (stepNum > firstIncomplete) {
@@ -254,8 +290,6 @@ async function renderBooking(id, step) {
   const nextBtn = document.querySelector('#next-step');
   const cancelBtn = document.querySelector('#cancel-draft');
 
-
-
   if (stepNum === 1) {
     content.innerHTML = step1;
     const select = document.querySelector('#space-select');
@@ -271,12 +305,9 @@ async function renderBooking(id, step) {
       draft = applyRoomChange(draft, newRoom);
       saveDraft(draft);
       replace(`/booking/${newRoom.id}/1`);
-      // перерисовка
       renderBooking(newRoom.id, 1);
     });
   }
-
-
 
   if (stepNum === 2) {
     content.innerHTML = step2;
@@ -301,8 +332,6 @@ async function renderBooking(id, step) {
     };
     [date, start, hours, people].forEach(el => el.addEventListener('input', onChange));
   }
-
-
 
   if (stepNum === 3) {
     content.innerHTML = step3;
@@ -330,7 +359,6 @@ async function renderBooking(id, step) {
     }
   }
 
-
   if (stepNum === 4) {
     content.innerHTML = step4;
     const review = document.querySelector('#review');
@@ -356,25 +384,62 @@ async function renderBooking(id, step) {
 
 
 
-
   prevBtn.addEventListener('click', () => {
     if (stepNum === 1) navigate('/spaces');
     else navigate(`/booking/${roomFromUrl.id}/${stepNum - 1}`);
   });
 
   nextBtn.textContent = stepNum === 4 ? 'Подтвердить' : 'Продолжить';
+  nextBtn.disabled = false;
 
-  form.addEventListener('submit', (e) => {
+  form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
+
     const v = validateStep(stepNum, draft, roomFromUrl, meta, tariffs);
     renderFieldErrors(v.errors);
     showFormError('');
     if (!v.valid) return;
+
     if (stepNum < 4) {
       navigate(`/booking/${roomFromUrl.id}/${stepNum + 1}`);
-    } else {
+      return;
+    }
 
-      showFormError('Отправка брони будет реализована на этапе 6.');
+    isSubmitting = true;
+    nextBtn.disabled = true;
+    const oldText = nextBtn.textContent;
+    nextBtn.textContent = 'Отправка…';
+
+    try {
+      const payload = {
+        spaceId: draft.spaceId,
+        date: draft.date,
+        startHour: draft.startHour,
+        hours: draft.hours,
+        people: draft.people,
+        serviceIds: draft.serviceIds
+      };
+      const created = await api.createBooking(payload);
+      resetDraft();
+      navigate(`/confirmation/${created.id}`);
+    } catch (err) {
+      if (err.status === 409) {
+        const busy = await loadBusyIntervals(draft.spaceId, draft.date);
+        navigate(`/booking/${roomFromUrl.id}/2`);
+        setTimeout(() => {
+          showFormError('Помещение уже занято на выбранное время. Выберите другое время.');
+          showBusyHint(busy);
+        }, 0);
+      } else if (err.status === 422) {
+        showFormError(err.message || 'Проверьте данные бронирования.');
+      } else {
+        showFormError((err.message || 'Ошибка сети') + '. Черновик сохранён — проверьте «Мои бронирования» или повторите позже.');
+      }
+    } finally {
+      isSubmitting = false;
+      nextBtn.disabled = false;
+      nextBtn.textContent = oldText;
     }
   });
 
@@ -389,11 +454,29 @@ async function renderBooking(id, step) {
 
 
 
-function renderConfirmation(id) {
+async function renderConfirmation(id) {
   setTitle('Подтверждение');
   app.innerHTML = confirmation;
   const result = document.querySelector('#booking-result');
-  result.textContent = `Бронь №${id} оформлена. Детали появятся на этапе 6.`;
+  result.textContent = 'Загрузка…';
+  try {
+    const b = await api.booking(id);
+    result.innerHTML = '';
+    const rows = [
+      ['Номер брони', String(b.id)],
+      ['Дата', b.date],
+      ['Время', `${b.startHour}:00 — ${b.startHour + b.hours}:00 (${b.hours} ч)`],
+      ['Участников', String(b.people)],
+      ['Итого', `${b.total} ₽`]
+    ];
+    for (const [k, v] of rows) {
+      const p = document.createElement('p');
+      p.textContent = `${k}: ${v}`;
+      result.append(p);
+    }
+  } catch (e) {
+    result.textContent = `Не удалось загрузить бронь: ${e.message}`;
+  }
 }
 
 async function handleRoute(matched) {
