@@ -9,6 +9,7 @@ import {
   loadDraft, saveDraft, resetDraft, updateDraft, applyRoomChange, emptyDraft
 } from './state/draft.js';
 
+
 import { api, onRetry } from './services/api.js';
 onRetry(({ attempt, maxAttempts, path }) => {
   const el =
@@ -97,6 +98,8 @@ async function renderCatalog() {
       frag.append(el);
     }
     list.append(frag);
+
+
   } catch (e) {
         status.textContent = '';
         const p = document.createElement('p');
@@ -126,10 +129,35 @@ async function renderDetail(id) {
     rate.textContent = `${space.hourlyRate} ₽/ч`;
     start.setAttribute('href', `/booking/${space.id}/1`);
     setTitle(space.name);
-  } catch (e) {
-    if (e.status === 404) { setTitle('404'); app.innerHTML = notFound; }
-    else showError(e.message, e.status);
-  }
+
+
+    } catch (e) {
+      if (e.status === 404) {
+        setTitle('404');
+        app.innerHTML = notFound;
+      } else {
+        setTitle('Ошибка загрузки');
+        app.innerHTML = '';
+        const box = document.createElement('section');
+        box.className = 'panel';
+        const h = document.createElement('h1');
+        h.textContent = 'Не удалось загрузить помещение';
+        const p = document.createElement('p');
+        p.textContent = e.message;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'button secondary';
+        btn.textContent = 'Повторить';
+        btn.addEventListener('click', () => renderDetail(id));
+        const back = document.createElement('a');
+        back.className = 'button';
+        back.setAttribute('data-route', '');
+        back.setAttribute('href', '/spaces');
+        back.textContent = 'В каталог';
+        box.append(h, p, btn, back);
+        app.append(box);
+      }
+    }
 }
 
 async function renderHistory() {
@@ -158,6 +186,7 @@ async function renderHistory() {
       el.append(h, p, price);
       list.append(el);
     }
+
    } catch (e) {
      const p = document.createElement('p');
      p.textContent = `Не удалось загрузить брони: ${e.message}`;

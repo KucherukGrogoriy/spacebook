@@ -1,9 +1,5 @@
-// HTTP-адаптер с ограниченным ретраем для GET.
-// Повторяем только GET при сетевой ошибке или 5xx: не более 2 повторов (итого 3 попытки).
-// POST и ответы 4xx не повторяем.
-
 const MAX_RETRIES = 2;
-const BASE_DELAY = 500; // мс, пауза перед 1-м повтором
+const BASE_DELAY = 500;
 
 let retryListener = null;
 export function onRetry(listener) {
