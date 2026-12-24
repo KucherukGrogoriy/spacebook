@@ -3,14 +3,23 @@ import {
   home, catalog, detail, booking, confirmation, history, notFound, card,
   step1, step2, step3, step4
 } from './views/templates.js';
-import { api } from './services/api.js';
 import { calculatePrice } from './domain/pricing.js';
 import { validateStep, firstIncompleteStep } from './domain/validation.js';
 import {
   loadDraft, saveDraft, resetDraft, updateDraft, applyRoomChange, emptyDraft
 } from './state/draft.js';
 
+import { api, onRetry } from './services/api.js';
+onRetry(({ attempt, maxAttempts, path }) => {
+  const el =
+    document.querySelector('#catalog-status') ||
+    document.querySelector('#form-error') ||
+    document.querySelector('#step-content');
+  if (el) el.textContent = `Попытка ${attempt} из ${maxAttempts}… (${path})`;
+});
 const app = document.querySelector('#app');
+
+
 
 let spacesCache = null;
 let servicesCache = null;
@@ -89,7 +98,15 @@ async function renderCatalog() {
     }
     list.append(frag);
   } catch (e) {
-    status.textContent = `Не удалось загрузить каталог: ${e.message}`;
+        status.textContent = '';
+        const p = document.createElement('p');
+        p.textContent = `Не удалось загрузить каталог: ${e.message}`;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'button secondary';
+        btn.textContent = 'Повторить';
+        btn.addEventListener('click', () => renderCatalog());
+        status.append(p, btn);
   }
 }
 
@@ -141,9 +158,16 @@ async function renderHistory() {
       el.append(h, p, price);
       list.append(el);
     }
-  } catch (e) {
-    list.textContent = `Не удалось загрузить брони: ${e.message}`;
-  }
+   } catch (e) {
+     const p = document.createElement('p');
+     p.textContent = `Не удалось загрузить брони: ${e.message}`;
+     const btn = document.createElement('button');
+     btn.type = 'button';
+     btn.className = 'button secondary';
+     btn.textContent = 'Повторить';
+     btn.addEventListener('click', () => renderHistory());
+     list.append(p, btn);
+   }
 }
 
 function renderNotFound() {
